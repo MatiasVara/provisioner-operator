@@ -66,8 +66,7 @@ pub struct SevSnp {
     group = "kubevirt.io",
     version = "v1",
     kind = "InitData",
-    namespaced,
-    status = "InitDataStatus"
+    namespaced
 )]
 pub struct InitDataSpec {
     #[serde(rename = "mrConfigId", skip_serializing_if = "Option::is_none")]
@@ -76,12 +75,6 @@ pub struct InitDataSpec {
     pub host_data: Option<String>,
     #[serde(rename = "oemStrings")]
     pub oem_strings: Vec<String>,
-}
-
-#[derive(Deserialize, Serialize, Clone, Debug, JsonSchema)]
-pub struct InitDataStatus {
-    #[serde(default)]
-    pub conditions: Option<Vec<serde_json::Value>>,
 }
 
 // --- Operator context ---
@@ -292,7 +285,6 @@ async fn provision_vmi(
             host_data,
             oem_strings: data.oem_strings,
         },
-        status: None,
     };
 
     initdata_api
