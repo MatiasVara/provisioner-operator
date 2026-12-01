@@ -7,6 +7,7 @@ mod trustee;
 //
 // SPDX-License-Identifier: MIT
 
+use std::fmt::Debug;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -14,7 +15,21 @@ use kube::runtime::Controller;
 use kube::runtime::watcher::Config as WatchConfig;
 
 use config::Config;
-use controller::{Context, VirtualMachineInstance, error_policy, reconcile};
+use controller::{
+    Context, VirtualMachine, VirtualMachineInstance, error_policy_vm, error_policy_vmi,
+    reconcile_vm, reconcile_vmi,
+};
+
+fn log_result<T, E: Debug>(kind: &str, result: Result<T, E>) {
+    if let Err(e) = result {
+        let msg = format!("{:?}", e);
+        if msg.contains("ObjectNotFound") {
+            tracing::debug!("{} no longer exists (already deleted): {}", kind, msg);
+        } else {
+            tracing::error!("{} controller error: {:?}", kind, e);
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -26,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
 
     let vmis: kube::Api<VirtualMachineInstance> =
         kube::Api::namespaced(client.clone(), &config.namespace);
+    let vms: kube::Api<VirtualMachine> = kube::Api::namespaced(client.clone(), &config.namespace);
 
     let ctx = Arc::new(Context {
         client,
@@ -33,19 +49,19 @@ async fn main() -> anyhow::Result<()> {
         http,
     });
 
-    Controller::new(vmis, WatchConfig::default())
-        .run(reconcile, error_policy, ctx)
-        .for_each(|result| async move {
-            if let Err(e) = result {
-                let msg = format!("{:?}", e);
-                if msg.contains("ObjectNotFound") {
-                    tracing::debug!("VMI no longer exists (already deleted): {}", msg);
-                } else {
-                    tracing::error!("Controller error: {:?}", e);
-                }
-            }
-        })
-        .await;
+    // VMIs drive provisioning: a VMI that references a LaunchData gets one
+    // created for its VM.
+    let vmi_controller = Controller::new(vmis, WatchConfig::default())
+        .run(reconcile_vmi, error_policy_vmi, ctx.clone())
+        .for_each(|result| async move { log_result("VMI", result) });
+
+    // VMs drive cleanup: deleting a VM revokes its provisioning record.
+    // Stopping a VM only deletes its VMI, so nothing is cleaned up.
+    let vm_controller = Controller::new(vms, WatchConfig::default())
+        .run(reconcile_vm, error_policy_vm, ctx)
+        .for_each(|result| async move { log_result("VM", result) });
+
+    tokio::join!(vmi_controller, vm_controller);
 
     Ok(())
 }
