@@ -327,14 +327,7 @@ async fn handle_deletion(
     }
 
     tracing::info!("VMI {}/{} deleted, notifying Trustee", namespace, name);
-    let url = format!(
-        "{}/provision/{}/{}",
-        ctx.config.provisioner_url(),
-        namespace,
-        name
-    );
-    let response = ctx.http.delete(&url).send().await?;
-    tracing::info!("Trustee cleanup response: status={}", response.status());
+    trustee::cleanup(&ctx.http, &ctx.config.provisioner_url(), name, namespace).await?;
 
     // The InitData CR is garbage-collected by Kubernetes via ownerReference.
 
