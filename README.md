@@ -7,9 +7,10 @@ for confidential Virtual Machines (CVMs) running on KubeVirt with Intel TDX and 
 
 The operator bridges two external systems: the **Trustee provisioner plugin** (which holds
 VM-specific secrets) and **KubeVirt** (which runs the VM). It watches for VMIs whose
-`launchSecurity` section contains an `initDataRef`, fetches the initial configuration data
-from Trustee, and creates an **InitData** custom resource that KubeVirt's virt-handler
-consumes before starting QEMU.
+`launchSecurity` section contains a `launchDataRef`, fetches the initial configuration data
+from Trustee, and creates a **LaunchData** custom resource
+([VEP #340](https://github.com/kubevirt/enhancements/pull/340)), owned by the VMI's
+VirtualMachine, that KubeVirt consumes before starting QEMU.
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -17,59 +18,71 @@ consumes before starting QEMU.
 │                                                              │
 │  ┌──────────────────┐  watch  ┌───────────────────────────┐ │
 │  │ provisioner-     │────────>│  VirtualMachineInstance    │ │
-│  │ operator         │         │  tdx:                     │ │
-│  │                  │         │    initDataRef: "vm-tdx1"  │ │
+│  │ operator         │         │  launchDataRef: "vm-tdx1"  │ │
+│  │                  │         └───────────────────────────┘ │
+│  │                  │  watch  ┌───────────────────────────┐ │
+│  │                  │────────>│  VirtualMachine            │ │
+│  │                  │         │  (finalizer)               │ │
 │  └────────┬─────────┘         └───────────────────────────┘ │
 │           │                                                  │
 │           │ POST /provision                                  │
 │           │ DELETE /provision/{ns}/{name}                     │
 │           │                                                  │
 │  ┌────────▼─────────┐  create ┌───────────────────────────┐ │
-│  │ Trustee           │         │  InitData CR              │ │
+│  │ Trustee           │         │  LaunchData CR            │ │
 │  │ provisioner plugin│ ─ ─ ─ >│  name: "vm-tdx1"          │ │
 │  └──────────────────┘         │  mrConfigId: <digest>     │ │
 │                               │  oemStrings: [<b64 toml>] │ │
-│                               │  ownerRef → VMI           │ │
+│                               │  ownerRef → VM (uid)      │ │
 │                               └───────────────────────────┘ │
 └──────────────────────────────────────────────────────────────┘
 ```
 
 The operator is built with [`kube-rs`](https://github.com/kube-rs/kube) and uses its
 controller runtime for watch/reconcile loops and its `Client` for Kubernetes API calls.
+It runs two controllers: one on VMIs, which provisions, and one on VMs, which cleans up.
 
 ## Interaction with KubeVirt
 
-The operator creates an **InitData** custom resource that virt-handler reads
-before launching QEMU.
+The operator creates a **LaunchData** custom resource that virt-controller verifies and
+passes to virt-launcher before launching QEMU.
 
 ### Reconcile flow
 
-1. A VMI is created with `initDataRef` in its `launchSecurity` (TDX or SEV-SNP).
-2. The operator detects the VMI and checks whether an `InitData` CR with the referenced
-   name already exists.
-3. If not, it contacts Trustee to obtain the VM's provisioning data.
+1. A VM is started and its VMI carries `launchDataRef` in its `launchSecurity` (TDX or
+   SEV-SNP). KubeVirt holds the VMI until the LaunchData exists.
+2. The operator detects the VMI and finds the VM that owns it, including the VM's UID,
+   from the VMI's controller `ownerReference`. VMIs without an owning VM are ignored;
+   KubeVirt rejects `launchDataRef` on them.
+3. If no `LaunchData` with the referenced name exists, the operator adds its finalizer to
+   the VM and contacts Trustee to obtain the VM's provisioning data.
 4. It constructs the initdata TOML, computes the measurement digest, and creates the
-   `InitData` CR with an `ownerReference` pointing back to the VMI.
-5. KubeVirt's virt-handler picks up the `InitData` CR and starts QEMU with the provided
-   `mrConfigId` (TDX) or `hostData` (SEV-SNP) and `oemStrings`.
+   `LaunchData` CR with a controller `ownerReference` to the VM that carries its UID.
+5. KubeVirt checks that the `LaunchData` is owned by the VMI's VM (same UID) and starts
+   QEMU with the provided `mrConfigId` (TDX) or `hostData` (SEV-SNP) and `oemStrings`.
 
-### VMI spec requirements
+If the `LaunchData` already exists and is owned by the same VM, the operator does
+nothing: this is what happens when a VM is stopped and started again, since the VM and
+its UID do not change. If it is owned by a different VM UID (for example a deleted VM
+with the same name that garbage collection has not removed yet), the operator does not
+reuse it and waits.
 
-The VM must declare `initDataRef` inside `launchSecurity`. The referenced name is also
-the name of the `InitData` CR that the operator will create.
+### VM spec requirements
 
-> **Convention:** use the VMI name as the `initDataRef` value (e.g. `initDataRef: "my-vm"`).
-> Since VMI names are unique within a namespace, this guarantees that no two VMIs will
-> reference the same `InitData` CR. The operator validates ownership and will reject a
-> VMI whose `initDataRef` points to an `InitData` CR already owned by a different VMI.
+The VM must declare `launchDataRef` inside `launchSecurity`. The referenced name is also
+the name of the `LaunchData` CR that the operator will create.
+
+> **Convention:** use the VM name as the `launchDataRef` value (e.g.
+> `launchDataRef: "my-vm"`). Since VM names are unique within a namespace, this
+> guarantees that no two VMs will reference the same `LaunchData` CR.
 
 #### Intel TDX
 
 ```yaml
 domain:
   launchSecurity:
-    tdx:
-      initDataRef: "vm-tdx1"
+    launchDataRef: "vm-tdx1"
+    tdx: {}
   firmware:
     bootloader:
       efi:
@@ -81,8 +94,8 @@ domain:
 ```yaml
 domain:
   launchSecurity:
-    sevSnp:
-      initDataRef: "vm-snp1"
+    launchDataRef: "vm-snp1"
+    sevSnp: {}
   firmware:
     bootloader:
       efi:
@@ -94,37 +107,45 @@ The operator handles both platforms in a single binary. For TDX it populates `mr
 SHA-256, 32 bytes). In both cases `oemStrings` carries the base64-encoded initdata TOML
 so the guest knows the KBS URL and resource path.
 
-### InitData CR
+### LaunchData CR
 
-The operator creates an `InitData` resource like:
+The operator creates a `LaunchData` resource like:
 
 ```yaml
 apiVersion: kubevirt.io/v1
-kind: InitData
+kind: LaunchData
 metadata:
-  name: vm-tdx1          # matches initDataRef in the VMI
+  name: vm-tdx1          # matches launchDataRef in the VMI
   namespace: default
   ownerReferences:
   - apiVersion: kubevirt.io/v1
-    kind: VirtualMachineInstance
+    kind: VirtualMachine
     name: my-vm
-    uid: <vmi-uid>
+    uid: <vm-uid>
+    controller: true
 spec:
-  mrConfigId: "<base64 SHA-384 digest>"     # TDX only
-  # hostData: "<base64 SHA-256 digest>"     # SEV-SNP only
-  oemStrings:
-  - "<base64-encoded initdata.toml>"
+  initData:
+    mrConfigId: "<base64 SHA-384 digest>"     # TDX only
+    # hostData: "<base64 SHA-256 digest>"     # SEV-SNP only
+    oemStrings:
+    - "<base64-encoded initdata.toml>"
 ```
 
-The `ownerReference` ensures the `InitData` CR is garbage-collected when the VMI is
-deleted.
+The `ownerReference` binds the `LaunchData` to that specific VM: KubeVirt only launches
+a VMI whose owning VM has that UID, and garbage collection deletes the `LaunchData` when
+the VM is deleted. KubeVirt makes both the spec and the `ownerReference` immutable, so
+the operator never updates an existing `LaunchData`.
 
 ### Finalizer
 
 The operator adds a finalizer (`provisioner-operator.confidentialcontainers.io/cleanup`)
-to each provisioned VMI. This blocks Kubernetes from deleting the VMI until the operator
-has notified Trustee to clean up the associated provisioning data. The `InitData` CR
-itself is garbage-collected automatically via its `ownerReference`.
+to each provisioned VM, before contacting Trustee. This blocks Kubernetes from deleting
+the VM until the operator has notified Trustee to clean up the associated provisioning
+data; if that call fails, the finalizer stays and the cleanup is retried. When removing
+it, the operator only removes its own finalizer and leaves any others in place.
+
+Stopping a VM deletes its VMI but not the VM, so neither the provisioning record nor
+the `LaunchData` is removed, and the VM reuses them on its next start.
 
 ## Interaction with Trustee provisioner plugin
 
@@ -138,7 +159,7 @@ is alive. If the health check fails, provisioning is skipped and retried later.
 
 ### Provision — `POST {KBS_URL}/kbs/v0/provisioner/provision`
 
-Called when a new VMI needs configuration data. Request body:
+Called when a VM needs configuration data, using the VM name. Request body:
 
 ```json
 {
@@ -163,23 +184,25 @@ The operator then constructs the initdata TOML locally using `KBS_URL` and `reso
 and derives the following values from it:
 
 - **`mrConfigId`**: base64-encoded SHA-384 digest of initdata.toml (48 bytes). Used for
-  Intel TDX — stored in `InitData.spec.mrConfigId`.
+  Intel TDX — stored in `LaunchData.spec.initData.mrConfigId`.
 - **`hostData`**: base64-encoded SHA-256 digest of initdata.toml (32 bytes).
-  Used for AMD SEV-SNP — stored in `InitData.spec.hostData`.
+  Used for AMD SEV-SNP — stored in `LaunchData.spec.initData.hostData`.
 - **`oemStrings`**: base64-encoded initdata.toml, injected as a SMBIOS OEM string (Type 11)
   so the guest knows the KBS URL and the resource path to fetch after attestation.
 
 ### Cleanup — `DELETE {KBS_URL}/kbs/v0/provisioner/provision/{namespace}/{name}`
 
-Called when the VMI is deleted. Trustee removes the provisioning record associated with
-the VM, revoking access to the KBS resource.
+Called when the VM is deleted (not when it is stopped). Trustee removes the provisioning
+record associated with the VM, revoking access to the KBS resource. A `404` response is
+treated as already cleaned up; any other error keeps the finalizer and is retried.
 
 ## Running the operator
 
 ### Prerequisites
 
-- A Kubernetes cluster with KubeVirt installed (the `InitData` CRD must be registered —
-  see the [InitData VEP](https://github.com/kubevirt/enhancements/pull/340)).
+- A Kubernetes cluster with KubeVirt installed, with the `LaunchData` CRD registered and
+  the `InjectLaunchData` feature gate enabled — see the
+  [LaunchData VEP](https://github.com/kubevirt/enhancements/pull/340).
 - A running Trustee provisioner plugin reachable from the operator.
 - `kubectl` configured with access to the cluster (`~/.kube/config` or `KUBECONFIG`).
 
@@ -210,7 +233,7 @@ All configuration is via environment variables:
 | Variable | Default | Description |
 |---|---|---|
 | `KBS_URL` | `http://127.0.0.1:8080` | Base URL of the KBS server (scheme + host + port). The operator derives the provisioner endpoint (`/kbs/v0/provisioner/provision`) and the health check endpoint (`/healthz`) from this. |
-| `WATCH_NAMESPACE` | `default` | Kubernetes namespace to watch for VMIs. |
+| `WATCH_NAMESPACE` | `default` | Kubernetes namespace to watch for VMIs and VMs. |
 | `RUST_LOG` | (none) | Log verbosity: `info` for lifecycle events, `debug` for HTTP details. |
 
 ### Deploying in-cluster
