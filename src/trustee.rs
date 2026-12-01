@@ -33,6 +33,36 @@ pub async fn health_check(client: &reqwest::Client, health_url: &str) -> Result<
     Ok(())
 }
 
+/// Revokes the provisioning record of a deleted VM. A missing record (404) is
+/// treated as already cleaned up. Any other failure is returned, so that the
+/// operator keeps its finalizer and retries instead of leaving the secret
+/// accessible.
+pub async fn cleanup(
+    client: &reqwest::Client,
+    provisioner_url: &str,
+    name: &str,
+    namespace: &str,
+) -> Result<(), Error> {
+    let response = client
+        .delete(format!(
+            "{}/provision/{}/{}",
+            provisioner_url, namespace, name
+        ))
+        .send()
+        .await?;
+
+    let status = response.status();
+    tracing::info!("Trustee cleanup response: status={}", status);
+
+    if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
+        return Err(Error::Provisioning(format!(
+            "Trustee cleanup failed: HTTP {}",
+            status
+        )));
+    }
+    Ok(())
+}
+
 pub async fn provision(
     client: &reqwest::Client,
     provisioner_url: &str,
