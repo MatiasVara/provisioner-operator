@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use kube::runtime::Controller;
+use kube::runtime::controller::Error as ControllerError;
 use kube::runtime::watcher::Config as WatchConfig;
 
 use config::Config;
@@ -20,14 +21,18 @@ use controller::{
     reconcile_vm, reconcile_vmi,
 };
 
-fn log_result<T, E: Debug>(kind: &str, result: Result<T, E>) {
-    if let Err(e) = result {
-        let msg = format!("{:?}", e);
-        if msg.contains("ObjectNotFound") {
-            tracing::debug!("{} no longer exists (already deleted): {}", kind, msg);
-        } else {
-            tracing::error!("{} controller error: {:?}", kind, e);
+/// Logs the outcome of a reconcile reported by a controller's result stream.
+fn log_result<T, R: Debug, Q: Debug>(kind: &str, result: Result<T, ControllerError<R, Q>>) {
+    match result {
+        Ok(_) => {}
+        // Already logged by the controller's error_policy, which also decides
+        // when to retry; logging it here as well would report it twice.
+        Err(ControllerError::ReconcilerFailed(..)) => {}
+        // The object was deleted before its reconcile ran, which is expected.
+        Err(ControllerError::ObjectNotFound(obj)) => {
+            tracing::debug!("{} {} no longer exists (already deleted)", kind, obj);
         }
+        Err(e) => tracing::error!("{} controller error: {:?}", kind, e),
     }
 }
 
